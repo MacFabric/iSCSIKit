@@ -58,6 +58,11 @@ public actor ISCSIConnection {
         var nextDataSN: UInt32 = 0
         /// R2TSN numbering is likewise sequential (§11.8.3).
         var nextR2TSN: UInt32 = 0
+        /// Write bytes already sent unsolicited or solicited by prior R2Ts;
+        /// with DataSequenceInOrder=Yes every R2T must advance monotonically.
+        var solicitedBytes = 0
+        /// R2Ts accepted so far for this write task.
+        var r2tCount = 0
         /// Completed early (cancelled or rejected); the entry stays so the
         /// target's late PDUs for this ITT — legal until the TMF response
         /// (§11.5) or post-Reject CHECK CONDITION (§11.17.1) — are absorbed.
@@ -83,12 +88,19 @@ public actor ISCSIConnection {
     /// arriving, and where that data is going.
     private struct Inbound {
         let head: PDUDeframer.Head
+        /// ITT of the Data-In task when `placement` was taken; nil otherwise.
+        let itt: UInt32?
         /// The read's own buffer, when the checks `handleDataIn` will make
         /// have already been made; nil for every other PDU, whose data is
         /// taken whole.
-        let placement: UnsafeMutableRawBufferPointer?
+        var placement: UnsafeMutableRawBufferPointer?
         /// Keeps `placement`'s memory alive while it is being filled.
-        let owner: ReadBuffer?
+        var owner: ReadBuffer?
+        /// True when the task was cancelled after direct placement began:
+        /// remaining segment bytes are drained into a scratch buffer so
+        /// framing and digests remain verified without writing to the
+        /// caller's `ReadBuffer`.
+        var discarding = false
         var filled = 0
     }
 
@@ -107,6 +119,19 @@ public actor ISCSIConnection {
     /// Upper bound on a reassembled Text response. SendTargets replies are the
     /// large case and run to kilobytes on a big array, not megabytes.
     static let maxTextResponseBytes = 1 << 20
+    /// Upper bound on continuation rounds in one Text exchange (stops 0-byte
+    /// F=0 continuation loops that never grow the byte buffer).
+    static let maxTextRounds = 64
+    /// Maximum background sends (R2T Data-Out, NOP-In echoes, text
+    /// continuations) queued ahead of a stalled socket before closing.
+    static let maxQueuedBackgroundSends = 64
+    /// Maximum concurrent target-initiated NOP-In echoes queued.
+    static let maxQueuedNopEchoes = 8
+    /// Minimum bytes an R2T may solicit unless it reaches the end of the write
+    /// (blocks 1-byte R2T amplification).
+    static let minR2TBytes = 512
+    /// Maximum R2Ts accepted for one write task.
+    static let maxR2TsPerTask = 4096
     private var deframer = PDUDeframer(maxDataSegmentLength: ISCSIConnection.loginPhaseSegmentLimit)
     public private(set) var parameters = OperationalParameters()
 
@@ -122,8 +147,10 @@ public actor ISCSIConnection {
     private var pendingTasks: [UInt32: PendingTask] = [:]
     private var pendingPings: [UInt32: Awaitable<Void>] = [:]
     private var pendingTMFs: [UInt32: Awaitable<TMFResponsePDU.Response>] = [:]
-    private var pendingText: [UInt32: (buffer: Data, completion: Awaitable<TextParameters>)] = [:]
-    private var pendingLogout: Awaitable<LogoutResponsePDU>?
+    private var pendingText: [UInt32: (buffer: Data, rounds: Int, completion: Awaitable<TextParameters>)] = [:]
+    private var pendingLogout: (itt: UInt32, completion: Awaitable<LogoutResponsePDU>)?
+    private var queuedBackgroundSends = 0
+    private var queuedNopEchoes = 0
     /// ITTs of pings cancelled locally: the echo already on the wire is a
     /// conforming PDU and is absorbed instead of tearing the connection down.
     private var retiredPings: Set<UInt32> = []
@@ -147,61 +174,70 @@ public actor ISCSIConnection {
     public func login() async throws -> LoginResult {
         guard state == .idle else { throw ConnectionError.protocolError("login on used connection") }
         guard !(loginConfig.requiresAuthentication && loginConfig.chap == nil) else {
+            await close(reason: .protocolError(
+                "authentication required but no CHAP credentials were supplied"))
             throw ConnectionError.protocolError(
                 "authentication required but no CHAP credentials were supplied")
         }
 
-        var machine = LoginStateMachine(config: loginConfig, cmdSN: cmdSN)
-        var request = machine.start()
-        var rounds = 0
-        while true {
-            // Bounded: the unauthenticated peer decides when login ends, and
-            // empty C-bit continuations spin forever without ever hitting the
-            // text-buffer cap. A round count, not a clock — deterministic on
-            // slow links, and this actor has no timeout policy.
-            rounds += 1
-            guard rounds <= Self.maxLoginRounds else {
-                let error = NegotiationError.protocolViolation(
-                    "login did not complete within \(Self.maxLoginRounds) round trips")
-                await close(reason: .loginFailed(error))
-                throw ConnectionError.loginFailed(error)
+        do {
+            var machine = LoginStateMachine(config: loginConfig, cmdSN: cmdSN)
+            var request = try machine.startChecked()
+            var rounds = 0
+            while true {
+                // Bounded: the unauthenticated peer decides when login ends, and
+                // empty C-bit continuations spin forever without ever hitting the
+                // text-buffer cap. A round count, not a clock — deterministic on
+                // slow links, and this actor has no timeout policy.
+                rounds += 1
+                guard rounds <= Self.maxLoginRounds else {
+                    throw NegotiationError.protocolViolation(
+                        "login did not complete within \(Self.maxLoginRounds) round trips")
+                }
+                try await sendRaw(serializer.serializeParts(request))
+                let response = try await receiveLoginResponse()
+                let outcome = try machine.receive(response)
+                switch outcome {
+                case .send(let next):
+                    request = next
+                case .redirect(let address, let permanent):
+                    await close(reason: .redirected(address: address, permanent: permanent))
+                    throw ConnectionError.redirected(address: address, permanent: permanent)
+                case .success(let result):
+                    parameters = result.parameters
+                    expStatSN = result.expStatSN
+                    maxCmdSN = result.maxCmdSN
+                    // Login is always digest-free; digests turn on now.
+                    let digests = DigestConfig(
+                        headerDigest: parameters.headerDigest,
+                        dataDigest: parameters.dataDigest
+                    )
+                    serializer = PDUSerializer(digests: digests)
+                    // Reconfigured, not replaced: a target may send its first
+                    // full-feature PDU (a NOP-In, an Async Message) in the same
+                    // TCP segment as the final Login Response, and a fresh
+                    // deframer would drop those bytes and lose framing.
+                    deframer.digests = digests
+                    deframer.maxDataSegmentLength = min(
+                        Int(parameters.initiatorMaxRecvDataSegmentLength), 1 << 24)
+                    state = .fullFeature
+                    startReadLoop()
+                    return result
+                }
             }
-            try await sendRaw(serializer.serializeParts(request))
-            let response = try await receiveLoginResponse()
-            let outcome: LoginStateMachine.Outcome
-            do {
-                outcome = try machine.receive(response)
-            } catch let error as NegotiationError {
-                await close(reason: .loginFailed(error))
-                throw ConnectionError.loginFailed(error)
-            }
-            switch outcome {
-            case .send(let next):
-                request = next
-            case .redirect(let address, let permanent):
-                await close(reason: .redirected(address: address, permanent: permanent))
-                throw ConnectionError.redirected(address: address, permanent: permanent)
-            case .success(let result):
-                parameters = result.parameters
-                expStatSN = result.expStatSN
-                maxCmdSN = result.maxCmdSN
-                // Login is always digest-free; digests turn on now.
-                let digests = DigestConfig(
-                    headerDigest: parameters.headerDigest,
-                    dataDigest: parameters.dataDigest
-                )
-                serializer = PDUSerializer(digests: digests)
-                // Reconfigured, not replaced: a target may send its first
-                // full-feature PDU (a NOP-In, an Async Message) in the same
-                // TCP segment as the final Login Response, and a fresh
-                // deframer would drop those bytes and lose framing.
-                deframer.digests = digests
-                deframer.maxDataSegmentLength = min(
-                    Int(parameters.initiatorMaxRecvDataSegmentLength), 1 << 24)
-                state = .fullFeature
-                startReadLoop()
-                return result
-            }
+        } catch let error as ConnectionError {
+            await close(reason: error)
+            throw error
+        } catch let error as NegotiationError {
+            await close(reason: .loginFailed(error))
+            throw ConnectionError.loginFailed(error)
+        } catch let error as PDUError {
+            let reason = ConnectionError.protocolError("\(error)")
+            await close(reason: reason)
+            throw reason
+        } catch {
+            await close(reason: .connectionLost("\(error)"))
+            throw error
         }
     }
 
@@ -279,6 +315,7 @@ public actor ISCSIConnection {
             if parameters.canSendUnsolicitedDataOut && offset < unsolicitedEnd {
                 unsolicitedTail = data.sub(offset, unsolicitedEnd - offset)
             }
+            pending.solicitedBytes = command.dataSegment.count + unsolicitedTail.count
             command.final = unsolicitedTail.isEmpty
         }
 
@@ -377,17 +414,18 @@ public actor ISCSIConnection {
     /// responses (F=0 and C=1 continuations) from the target.
     public func textExchange(_ params: TextParameters) async throws -> TextParameters {
         try ensureOpen()
+        let encoded = try params.encodeValidated()
         try await waitForWindow()
         let itt = allocateITT()
         let completion = Awaitable<TextParameters>()
-        pendingText[itt] = (Data(), completion)
+        pendingText[itt] = (Data(), 0, completion)
 
         var req = TextRequestPDU()
         req.initiatorTaskTag = itt
         req.targetTransferTag = 0xFFFF_FFFF
         req.cmdSN = cmdSN
         req.expStatSN = expStatSN
-        req.dataSegment = params.encode()
+        req.dataSegment = encoded
         cmdSN &+= 1
         try await sendRaw(serializer.serializeParts(req))
         return try await suspend(completion)
@@ -396,13 +434,17 @@ public actor ISCSIConnection {
     /// Clean logout. Returns Time2Wait/Time2Retain from the target.
     public func logout(reason: LogoutRequestPDU.Reason = .closeSession) async throws -> LogoutResponsePDU {
         try ensureOpen()
+        guard pendingLogout == nil else {
+            throw ConnectionError.protocolError("logout already in progress")
+        }
+        let itt = allocateITT()
         let completion = Awaitable<LogoutResponsePDU>()
-        pendingLogout = completion
+        pendingLogout = (itt, completion)
 
         var req = LogoutRequestPDU()
         req.immediate = true
         req.reason = reason
-        req.initiatorTaskTag = allocateITT()
+        req.initiatorTaskTag = itt
         req.cid = loginConfig.cid
         req.cmdSN = cmdSN
         req.expStatSN = expStatSN
@@ -501,18 +543,37 @@ public actor ISCSIConnection {
     /// the connection exactly as an awaited one does; and one that never
     /// completes is ended, as before, by whoever closes the connection — the
     /// task's deadline or the keepalive.
-    private func sendWithoutWaiting(_ parts: [Data]) {
+    private func sendWithoutWaiting(_ parts: [Data], isNopEcho: Bool = false) throws {
+        guard queuedBackgroundSends < Self.maxQueuedBackgroundSends else {
+            throw ConnectionError.protocolError(
+                "outbound background send queue exceeded \(Self.maxQueuedBackgroundSends) pending sends")
+        }
+        if isNopEcho {
+            guard queuedNopEchoes < Self.maxQueuedNopEchoes else {
+                throw ConnectionError.protocolError(
+                    "target NOP-In ping flood exceeded \(Self.maxQueuedNopEchoes) queued echoes")
+            }
+            queuedNopEchoes += 1
+        }
+        queuedBackgroundSends += 1
         let previous = lastSend
         let transport = self.transport
         lastSend = Task { [weak self] in
             _ = await previous?.result
             do {
                 try await transport.send(contentsOf: parts)
+                await self?.finishBackgroundSend(isNopEcho: isNopEcho)
             } catch {
+                await self?.finishBackgroundSend(isNopEcho: isNopEcho)
                 await self?.close(reason: .connectionLost("send failed: \(error)"))
                 throw error
             }
         }
+    }
+
+    private func finishBackgroundSend(isNopEcho: Bool) {
+        if queuedBackgroundSends > 0 { queuedBackgroundSends -= 1 }
+        if isNopEcho && queuedNopEchoes > 0 { queuedNopEchoes -= 1 }
     }
 
     private func sendRaw(_ parts: [Data]) async throws {
@@ -577,9 +638,26 @@ public actor ISCSIConnection {
                     continue
                 }
                 let target = placement(for: head)
-                inbound = Inbound(head: head, placement: target?.bytes, owner: target?.owner)
+                inbound = Inbound(
+                    head: head,
+                    itt: target != nil ? head.bhs.beU32(16) : nil,
+                    placement: target?.bytes,
+                    owner: target?.owner
+                )
             }
             guard var current = inbound else { continue }
+            if current.discarding {
+                var scratch = [UInt8](repeating: 0, count: 4096)
+                while deframer.dataRemaining > 0 {
+                    let moved = scratch.withUnsafeMutableBytes { deframer.readData(into: $0) }
+                    if moved == 0 { return }
+                }
+                guard try deframer.finishData() else { return }
+                inbound = nil
+                try await handle(RawPDU(bhs: current.head.bhs, ahs: current.head.ahs),
+                                 placedBytes: current.head.dataLength)
+                continue
+            }
             guard let room = current.placement else {
                 guard let data = try deframer.takeData() else { return }
                 inbound = nil
@@ -646,11 +724,15 @@ public actor ISCSIConnection {
         case .logoutResponse(let resp):
             try advanceStatSN(resp.statSN)
             updateWindow(expCmdSN: resp.expCmdSN, maxCmdSN: resp.maxCmdSN)
-            guard let completion = pendingLogout else {
+            guard let pending = pendingLogout else {
                 throw ConnectionError.protocolError("unsolicited logout response")
             }
+            guard resp.initiatorTaskTag == pending.itt else {
+                throw ConnectionError.protocolError(
+                    "logout response ITT \(resp.initiatorTaskTag), expected \(pending.itt)")
+            }
             pendingLogout = nil
-            completion.complete(.success(resp))
+            pending.completion.complete(.success(resp))
         case .asyncMessage(let msg):
             try advanceStatSN(msg.statSN)
             updateWindow(expCmdSN: msg.expCmdSN, maxCmdSN: msg.maxCmdSN)
@@ -808,14 +890,28 @@ public actor ISCSIConnection {
             throw ConnectionError.protocolError(
                 "R2T requests \(length) bytes, MaxBurstLength is \(parameters.maxBurstLength)")
         }
+        guard start == pending.solicitedBytes else {
+            throw ConnectionError.protocolError(
+                "R2T offset \(start), expected \(pending.solicitedBytes)")
+        }
         guard start + length <= data.count else {
             throw ConnectionError.protocolError("R2T requests bytes beyond write buffer")
         }
+        let remaining = data.count - start
+        guard length >= min(remaining, Self.minR2TBytes) else {
+            throw ConnectionError.protocolError(
+                "R2T requests \(length) bytes with \(remaining) remaining (minimum \(Self.minR2TBytes))")
+        }
+        guard pending.r2tCount < Self.maxR2TsPerTask else {
+            throw ConnectionError.protocolError("R2T count exceeded \(Self.maxR2TsPerTask) for one task")
+        }
+        pending.solicitedBytes = start + length
+        pending.r2tCount += 1
         // A terminated task still answers its R2Ts: the target must collect
         // the solicited data before it can complete the abort (§11.5).
         //
         // Queued whole and not waited for; see `sendWithoutWaiting`.
-        sendWithoutWaiting(dataOutSequence(
+        try sendWithoutWaiting(dataOutSequence(
             itt: r2t.initiatorTaskTag,
             lun: pending.task.lun,
             ttt: r2t.targetTransferTag,
@@ -883,7 +979,7 @@ public actor ISCSIConnection {
                 nop.dataSegment.prefix(Int(parameters.targetMaxRecvDataSegmentLength)))
             // Not waited for either: it queues behind any Data-Out already
             // on its way, and the loop must keep receiving meanwhile.
-            sendWithoutWaiting(serializer.serializeParts(reply))
+            try sendWithoutWaiting(serializer.serializeParts(reply), isNopEcho: true)
         }
         // Else: both tags reserved — a pure ExpCmdSN/MaxCmdSN update
         // (§11.19.1); the window was already folded in by handle().
@@ -892,6 +988,14 @@ public actor ISCSIConnection {
     private func handleTextResponse(_ resp: TextResponsePDU) async throws {
         guard var entry = pendingText[resp.initiatorTaskTag] else {
             throw ConnectionError.protocolError("text response for unknown ITT")
+        }
+        entry.rounds += 1
+        guard entry.rounds <= Self.maxTextRounds else {
+            pendingText.removeValue(forKey: resp.initiatorTaskTag)
+            let error = ConnectionError.protocolError(
+                "text response exceeded \(Self.maxTextRounds) rounds")
+            entry.completion.complete(.failure(error))
+            throw error
         }
         entry.buffer.append(resp.dataSegment)
         // Bounded: the target decides when a continued sequence ends.
@@ -909,11 +1013,16 @@ public actor ISCSIConnection {
             guard resp.targetTransferTag != 0xFFFF_FFFF else {
                 throw ConnectionError.protocolError("non-final text response with reserved TTT")
             }
+            // Never suspend on `waitForWindow()` inside `runReadLoop`: only
+            // this loop advances `maxCmdSN`, so waiting here self-deadlocks.
+            guard !Serial.lt(maxCmdSN, cmdSN) else {
+                pendingText.removeValue(forKey: resp.initiatorTaskTag)
+                let error = ConnectionError.protocolError(
+                    "non-final text response with closed command window")
+                entry.completion.complete(.failure(error))
+                throw error
+            }
             pendingText[resp.initiatorTaskTag] = entry
-            // Through the command window: bumping CmdSN past MaxCmdSN would
-            // wedge the session, since the target ignores everything outside
-            // the window.
-            try await waitForWindow()
             var req = TextRequestPDU()
             req.initiatorTaskTag = resp.initiatorTaskTag
             req.targetTransferTag = resp.targetTransferTag
@@ -921,7 +1030,7 @@ public actor ISCSIConnection {
             req.cmdSN = cmdSN
             req.expStatSN = expStatSN
             cmdSN &+= 1
-            try await sendRaw(serializer.serializeParts(req))
+            try sendWithoutWaiting(serializer.serializeParts(req))
         } else {
             pendingText.removeValue(forKey: resp.initiatorTaskTag)
             do {
@@ -939,17 +1048,18 @@ public actor ISCSIConnection {
     /// response can actually be received.
     private func honorTargetLogoutRequest(deadlineSeconds: UInt16) async throws {
         guard pendingLogout == nil else { return } // a logout is already in flight
+        let itt = allocateITT()
         let completion = Awaitable<LogoutResponsePDU>()
-        pendingLogout = completion
+        pendingLogout = (itt, completion)
 
         var req = LogoutRequestPDU()
         req.immediate = true
         req.reason = .closeSession
-        req.initiatorTaskTag = allocateITT()
+        req.initiatorTaskTag = itt
         req.cid = loginConfig.cid
         req.cmdSN = cmdSN
         req.expStatSN = expStatSN
-        try await sendRaw(serializer.serializeParts(req))
+        try sendWithoutWaiting(serializer.serializeParts(req))
 
         let seconds = deadlineSeconds == 0 ? 5 : Int(min(deadlineSeconds, 30))
         let limit = Duration.seconds(seconds)
@@ -977,10 +1087,14 @@ public actor ISCSIConnection {
                 if !pending.terminated {
                     pending.terminated = true
                     pending.completion.complete(.failure(ConnectionError.taskRejected(reject.reason)))
+                    // §11.17.1 obliges the target to follow with a CHECK
+                    // CONDITION for the terminated task; retire the tombstone
+                    // after a bounded wait in case a hostile target never does.
+                    Task { [weak self] in
+                        try? await Task.sleep(for: .seconds(5))
+                        await self?.retireTerminatedTask(itt: itt)
+                    }
                 }
-                // The entry stays: §11.17.1 obliges the target to follow with
-                // a CHECK CONDITION response for the terminated task, and
-                // that response retires the ITT.
                 return
             }
             if let ping = pendingPings.removeValue(forKey: itt) {
@@ -1006,6 +1120,12 @@ public actor ISCSIConnection {
         // entry stays, flagged — the target may legally deliver the task's
         // response or data until it answers the TMF (§11.5).
         pending.terminated = true
+        if var current = inbound, current.itt == itt {
+            current.placement = nil
+            current.owner = nil
+            current.discarding = true
+            inbound = current
+        }
         pending.completion.complete(.failure(CancellationError()))
         let lun = pending.task.lun
         let refCmdSN = pending.cmdSN
@@ -1051,8 +1171,10 @@ public actor ISCSIConnection {
         pendingTMFs = [:]
         for (_, entry) in pendingText { entry.completion.complete(.failure(reason)) }
         pendingText = [:]
-        pendingLogout?.complete(.failure(reason))
+        pendingLogout?.completion.complete(.failure(reason))
         pendingLogout = nil
+        queuedBackgroundSends = 0
+        queuedNopEchoes = 0
         retiredPings = []
         for w in windowWaiters { w.complete(.failure(reason)) }
         windowWaiters = []

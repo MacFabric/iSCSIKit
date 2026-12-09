@@ -15,6 +15,10 @@ public enum IQN {
             let hex = name.dropFirst(4)
             return hex.count == 16 && hex.allSatisfy { $0.isHexDigit }
         }
+        if name.hasPrefix("naa.") {
+            let hex = name.dropFirst(4)
+            return (hex.count == 16 || hex.count == 32) && hex.allSatisfy { $0.isHexDigit }
+        }
         return false
     }
 
@@ -24,12 +28,12 @@ public enum IQN {
         let lowered = raw.lowercased()
         var out = ""
         for ch in lowered {
-            if ch.isLetter || ch.isNumber || ch == "-" || ch == "." {
+            if ch.isASCII && (ch.isLetter || ch.isNumber || ch == "-" || ch == ".") {
                 out.append(ch)
             } else if ch == " " || ch == "_" {
                 out.append("-")
             }
-            // else: drop parentheses, punctuation, etc.
+            // else: drop parentheses, punctuation, non-ASCII characters, etc.
         }
         // Collapse repeats and trim separators.
         while out.contains("--") { out = out.replacingOccurrences(of: "--", with: "-") }

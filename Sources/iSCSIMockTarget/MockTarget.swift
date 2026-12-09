@@ -350,11 +350,19 @@ public actor MockTarget {
                     continue
                 }
                 if config.requireChap && chapState == 1 {
+                    let gotResponse = text["CHAP_R"].flatMap { try? CHAP.decodeValue($0) }
+                    let expectedResponse = config.chapSecret.map {
+                        CHAP.response(id: chapID, secret: $0, challenge: chapChallenge)
+                    }
+                    let responseMatches: Bool = {
+                        guard let got = gotResponse, let exp = expectedResponse, got.count == exp.count else {
+                            return false
+                        }
+                        return zip(got, exp).reduce(0) { $0 | ($1.0 ^ $1.1) } == 0
+                    }()
                     guard
                         let name = text["CHAP_N"], name == config.chapUser,
-                        let rStr = text["CHAP_R"],
-                        let secret = config.chapSecret,
-                        try CHAP.decodeValue(rStr) == CHAP.response(id: chapID, secret: secret, challenge: chapChallenge)
+                        responseMatches
                     else {
                         try await sendLoginResponse(
                             to: request, text: TextParameters(),
@@ -366,7 +374,7 @@ public actor MockTarget {
                     reply.append("TargetPortalGroupTag", "1")
                     // Mutual CHAP if the initiator challenged us.
                     if let iStr = text["CHAP_I"], let cStr = text["CHAP_C"] {
-                        guard let mutual = config.mutualSecret else {
+                        guard let mutual = config.mutualSecret, mutual != config.chapSecret else {
                             try await sendLoginResponse(
                                 to: request, text: TextParameters(),
                                 transit: false, statusClass: 2, statusDetail: 1
@@ -375,6 +383,13 @@ public actor MockTarget {
                         }
                         let theirID = try CHAP.decodeID(iStr)
                         let theirChallenge = try CHAP.decodeValue(cStr)
+                        guard !theirChallenge.isEmpty, theirChallenge.count <= 1024 else {
+                            try await sendLoginResponse(
+                                to: request, text: TextParameters(),
+                                transit: false, statusClass: 2, statusDetail: 1
+                            )
+                            throw TransportError.closed
+                        }
                         reply.append("CHAP_N", config.mutualName)
                         reply.append(
                             "CHAP_R",
@@ -461,8 +476,10 @@ public actor MockTarget {
                     pick = preferred
                 } else if offers.contains("None") {
                     pick = "None"
+                } else if let first = offers.first {
+                    pick = first
                 } else {
-                    pick = offers[0]
+                    pick = "None"
                 }
                 answers.append(key, pick)
                 if key == "HeaderDigest" { negotiated.headerDigest = pick == "CRC32C" }
@@ -639,7 +656,15 @@ public actor MockTarget {
             try await sendReadResult(for: command, data: payload)
         case 0x2A, 0x8A: // WRITE (10) / WRITE (16)
             let (lba, blocks) = parseReadWrite(command.cdb)
-            let total = Int(blocks) * disk.blockSize
+            let (endLBA, lbaOverflow) = lba.addingReportingOverflow(UInt64(blocks))
+            let (total, sizeOverflow) = Int(blocks).multipliedReportingOverflow(by: disk.blockSize)
+            guard !lbaOverflow, !sizeOverflow,
+                  endLBA <= disk.capacityBlocks,
+                  total <= (64 << 20)
+            else {
+                try await sendCheckCondition(itt: command.initiatorTaskTag, key: 0x05, asc: 0x21, ascq: 0x00)
+                return
+            }
             let immediate = command.dataSegment.count
             let edtl = Int(command.expectedDataTransferLength)
             let firstBurst = min(Int(negotiated.firstBurstLength), edtl)

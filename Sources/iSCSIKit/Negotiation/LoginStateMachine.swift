@@ -206,6 +206,25 @@ public struct LoginStateMachine: Sendable {
         }
     }
 
+    /// First login request, rejecting missing required authentication or
+    /// unencodable names before anything is placed on the wire.
+    public mutating func startChecked() throws -> LoginRequestPDU {
+        if config.requiresAuthentication && chapExchange == nil {
+            throw NegotiationError.authenticationFailed(
+                "authentication required but no CHAP credentials were supplied")
+        }
+        guard TextParameters.isValidValue(config.initiatorName) else {
+            throw NegotiationError.protocolViolation("initiator name contains NUL")
+        }
+        if let target = config.targetName, !TextParameters.isValidValue(target) {
+            throw NegotiationError.protocolViolation("target name contains NUL")
+        }
+        if let chap = config.chap, !TextParameters.isValidValue(chap.name) {
+            throw NegotiationError.protocolViolation("CHAP user name contains NUL")
+        }
+        return start()
+    }
+
     /// First login request.
     public mutating func start() -> LoginRequestPDU {
         var params = TextParameters()
@@ -214,10 +233,13 @@ public struct LoginStateMachine: Sendable {
         if config.sessionType == .normal, let target = config.targetName {
             params.append("TargetName", target)
         }
-        if chapExchange != nil {
+        if chapExchange != nil || config.requiresAuthentication {
             // Stated up front because a target that rejects only the mutual
             // half fails three PDUs later; the trace is the only record of
             // which half was attempted.
+            // When `requiresAuthentication` is set without credentials, never
+            // silently downgrade to AuthMethod=None; `receive` will fail even
+            // if the caller skipped `startChecked()`.
             note("offering AuthMethod=CHAP as “\(config.chap?.name ?? "?")”, "
                  + "mutual=\(config.chap?.wantsMutual == true ? "yes" : "no")"
                  + (config.chap?.mutualName.map { ", expecting the target to name “\($0)”" } ?? ""))
@@ -248,23 +270,16 @@ public struct LoginStateMachine: Sendable {
         guard stage != .done else {
             throw NegotiationError.protocolViolation("login already complete")
         }
-
-        // Status handling first.
-        if response.isRedirect {
-            let text = try TextParameters.decode(incomingText + response.dataSegment)
-            guard let address = text["TargetAddress"] else {
-                throw NegotiationError.protocolViolation("redirect without TargetAddress")
-            }
-            stage = .done
-            let permanent = response.statusDetail == 2
-            note("target redirected the login \(permanent ? "permanently" : "temporarily") "
-                 + "to \(address)")
-            return .redirect(address: address, permanent: permanent)
+        if config.requiresAuthentication && chapExchange == nil {
+            throw NegotiationError.authenticationFailed(
+                "authentication required but no CHAP credentials were supplied")
         }
-        // A success response must be an answer to the request we sent: it
-        // echoes our ISID and ITT, operates at protocol version 0x00
-        // (§11.13.1), and belongs to the stage we are negotiating (§11.12.3).
-        if response.isSuccess {
+
+        // Every accepted response — success or redirect — must answer the
+        // request we sent: echoing our ISID and ITT, operating at protocol
+        // version 0x00 (§11.13.1), and belonging to the stage we are
+        // negotiating (§11.12.3).
+        if response.isSuccess || response.isRedirect {
             guard response.isid.bytes == config.isid.bytes else {
                 throw NegotiationError.protocolViolation("login response ISID does not echo ours")
             }
@@ -282,6 +297,23 @@ public struct LoginStateMachine: Sendable {
             }
         }
 
+        // Status handling first.
+        if response.isRedirect {
+            guard incomingText.count + response.dataSegment.count <= Self.loginTextLimit else {
+                throw NegotiationError.protocolViolation(
+                    "redirect login text exceeded \(Self.loginTextLimit) bytes")
+            }
+            let text = try TextParameters.decode(incomingText + response.dataSegment)
+            guard let address = text["TargetAddress"] else {
+                throw NegotiationError.protocolViolation("redirect without TargetAddress")
+            }
+            stage = .done
+            let permanent = response.statusDetail == 2
+            note("target redirected the login \(permanent ? "permanently" : "temporarily") "
+                 + "to \(address)")
+            return .redirect(address: address, permanent: permanent)
+        }
+
         guard response.isSuccess else {
             // The stage is half the diagnosis: rejected awaiting the CHAP
             // *result* = our response was refused; awaiting the *challenge* =
@@ -295,14 +327,14 @@ public struct LoginStateMachine: Sendable {
             )
         }
 
-        // StatSN tracking: adopt the target's StatSN on the first response.
+        // StatSN tracking: adopt the target's StatSN on the first response;
+        // every subsequent login response advances StatSN by 1 (§11.13.4).
         if !seenFirstResponse {
             seenFirstResponse = true
             expStatSN = response.statSN &+ 1
         } else if response.statSN == expStatSN {
             expStatSN &+= 1
-        } else if !response.dataSegment.isEmpty || response.transit {
-            // Login responses advance StatSN; a mismatch is a protocol error.
+        } else {
             throw NegotiationError.protocolViolation(
                 "login StatSN \(response.statSN), expected \(expStatSN)"
             )
@@ -394,6 +426,10 @@ public struct LoginStateMachine: Sendable {
                 // Target wants more security negotiation we don't support.
                 throw NegotiationError.authenticationFailed("target did not complete security stage")
             }
+            guard response.nextStage == .loginOperationalNegotiation else {
+                throw NegotiationError.protocolViolation(
+                    "unexpected security-stage nextStage \(response.nextStage)")
+            }
             stage = .operational
             let proposal = engine.proposeOperational(
                 desired: config.desired,
@@ -413,6 +449,10 @@ public struct LoginStateMachine: Sendable {
                 guard response.transit else {
                     throw NegotiationError.authenticationFailed("target held us in security stage")
                 }
+                guard response.nextStage == .loginOperationalNegotiation else {
+                    throw NegotiationError.protocolViolation(
+                        "unexpected security-stage nextStage \(response.nextStage)")
+                }
                 if let method = text["AuthMethod"], method != "None" {
                     throw NegotiationError.authenticationFailed("target requires AuthMethod=\(method)")
                 }
@@ -429,7 +469,11 @@ public struct LoginStateMachine: Sendable {
             }
 
             let replies = try engine.process(text)
-            if response.transit && response.nextStage == .fullFeaturePhase {
+            if response.transit {
+                guard response.nextStage == .fullFeaturePhase else {
+                    throw NegotiationError.protocolViolation(
+                        "invalid operational-stage nextStage \(response.nextStage)")
+                }
                 guard replies.isEmpty else {
                     throw NegotiationError.protocolViolation(
                         "target offered new keys on its transit response"

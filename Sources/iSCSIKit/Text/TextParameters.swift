@@ -40,13 +40,48 @@ public struct TextParameters: Sendable, Equatable {
     public var isEmpty: Bool { pairs.isEmpty }
     public var keys: [String] { pairs.map(\.key) }
 
-    /// Wire form: key=value NUL, concatenated.
+    /// True when `key` can be encoded without corrupting wire framing (non-empty,
+    /// no NUL and no '=').
+    public static func isValidKey(_ key: String) -> Bool {
+        !key.isEmpty && !key.utf8.contains(0x00) && !key.utf8.contains(0x3D)
+    }
+
+    /// True when `value` can be encoded without terminating the parameter early
+    /// (no embedded NUL).
+    public static func isValidValue(_ value: String) -> Bool {
+        !value.utf8.contains(0x00)
+    }
+
+    /// Reject any pair that would inject extra key=value records on the wire.
+    public func validate() throws {
+        for (key, value) in pairs {
+            guard Self.isValidKey(key) else {
+                throw PDUError.malformed("invalid text parameter key")
+            }
+            guard Self.isValidValue(value) else {
+                throw PDUError.malformed("text parameter value for \(key) contains NUL")
+            }
+        }
+    }
+
+    /// Validated wire form: throws if any key or value would break framing.
+    public func encodeValidated() throws -> Data {
+        try validate()
+        return encode()
+    }
+
+    /// Wire form: key=value NUL, concatenated. Strips any embedded NUL (and '='
+    /// in keys) as defense-in-depth so an unvalidated caller can never inject
+    /// extra key=value pairs onto the wire.
     public func encode() -> Data {
         var out = Data()
         for (key, value) in pairs {
-            out.append(Data(key.utf8))
+            let safeKey = key.utf8.filter { $0 != 0x00 && $0 != 0x3D }
+            guard !safeKey.isEmpty else { continue }
+            let safeValue = value.utf8.filter { $0 != 0x00 }
+            out.append(contentsOf: safeKey)
             out.append(0x3D) // '='
-            out.append(Data(value.utf8))
+            out.append(contentsOf: safeValue)
             out.append(0x00)
         }
         return out

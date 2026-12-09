@@ -183,35 +183,45 @@ public actor ISCSIBlockDevice: BlockDeviceBackend {
         }
 
         try await withThrowingTaskGroup(of: Void.self) { group in
-            for chunk in plan {
+            var next = 0
+            func addNext() {
+                let chunk = plan[next]
+                next += 1
                 group.addTask { [self] in
                     _ = try await readChunk(lba: chunk.lba, blocks: chunk.blocks,
                                             blockSize: bs, into: chunk.region)
                 }
             }
-            try await group.waitForAll()
+            while next < min(Self.maxChunksInFlight, plan.count) { addNext() }
+            while try await group.next() != nil {
+                if next < plan.count { addNext() }
+            }
         }
         return buffer.data()
     }
 
     /// One READ(16). With `region`, the data is received there and the
-    /// returned `Data` is empty; the command must then deliver all of it,
-    /// because a short piece in the middle of a larger read has nowhere to
-    /// be reported. Without, the result is the command's own buffer, short
-    /// if the target said so.
+    /// returned `Data` is empty; without, the result is the command's own
+    /// buffer. Either way a block read must deliver every requested byte — a
+    /// short GOOD read (residual underflow) is refused rather than returning
+    /// truncated data.
     private func readChunk(lba: UInt64, blocks: Int, blockSize bs: Int,
                            into region: ReadBuffer.Region? = nil) async throws -> Data {
+        let expectedBytes = blocks * bs
         let result = try await executeRetryingTransientStatus(SCSITask(
             lun: lunAddress,
             cdb: CDB.read16(lba: lba, blocks: UInt32(blocks)),
-            direction: .read(expectedLength: UInt32(blocks * bs)),
+            direction: .read(expectedLength: UInt32(expectedBytes)),
             readDestination: region
         ))
         guard result.isGood else {
             throw BlockDeviceError.scsiError(
                 status: result.status, sense: result.sense.flatMap(SenseData.init))
         }
-        if region != nil, result.residualCount != 0, !result.residualIsOverflow {
+        if result.residualCount != 0 && !result.residualIsOverflow {
+            throw BlockDeviceError.notReady
+        }
+        if region == nil && result.data.count != expectedBytes {
             throw BlockDeviceError.notReady
         }
         return result.data

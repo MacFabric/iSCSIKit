@@ -21,6 +21,7 @@ public actor ISCSISession {
     private var connection: ISCSIConnection?
     private var loginResult: LoginResult?
     private var keepaliveTask: Task<Void, Never>?
+    private var activationTask: Task<LoginResult, any Error>?
     private var recoveryTask: Task<Void, any Error>?
     private var loggedOut = false
     /// Latched when recovery gives up: the session is dead until an explicit
@@ -58,23 +59,31 @@ public actor ISCSISession {
 
     // MARK: - Lifecycle
 
-    /// Log in (initial activation).
+    /// Log in (initial activation). Coalesces concurrent callers onto a single
+    /// login so duplicate sessions and keepalive tasks cannot leak.
     @discardableResult
     public func activate() async throws -> LoginResult {
         recoveryFailed = nil
         loggedOut = false
-        guard connection == nil else { return loginResult! }
-        let result = try await establish()
-        return result
+        if let loginResult, connection != nil { return loginResult }
+        if let existing = activationTask { return try await existing.value }
+        let task = Task { try await self.establish() }
+        activationTask = task
+        defer { activationTask = nil }
+        return try await task.value
     }
 
-    /// Ends the session, including a recovery in progress: without stopping
-    /// it, a recovery that was backing off when the user detached logged in
-    /// again afterwards and left a live session nothing would ever log out.
+    /// Ends the session, including a recovery or activation in progress: without
+    /// stopping it, a recovery that was backing off when the user detached logged
+    /// in again afterwards and left a live session nothing would ever log out.
     public func logout() async throws {
         loggedOut = true
         keepaliveTask?.cancel()
         keepaliveTask = nil
+        if let activation = activationTask {
+            activation.cancel()
+            _ = try? await activation.value
+        }
         if let recovery = recoveryTask {
             recovery.cancel()
             _ = try? await recovery.value
@@ -365,11 +374,13 @@ public enum Discovery {
         transport: any ConnectionTransport,
         initiatorName: String,
         chap: CHAP.Credentials? = nil,
+        requiresAuthentication: Bool = false,
         timeout: Duration? = SessionPolicy().loginTimeout,
         trace: (@Sendable (String) -> Void)? = nil
     ) async throws -> [DiscoveredTarget] {
         var config = LoginConfig(initiatorName: initiatorName, sessionType: .discovery,
                                  chap: chap, trace: trace)
+        config.requiresAuthentication = requiresAuthentication
         config.desired.offerDigests = false
         let connection = ISCSIConnection(transport: transport, login: config)
         let response: TextParameters
@@ -393,12 +404,21 @@ public enum Discovery {
 
     static func parse(_ params: TextParameters) -> [DiscoveredTarget] {
         var result: [DiscoveredTarget] = []
+        var acceptingCurrent = false
         for (key, value) in params.pairs {
             switch key {
             case "TargetName":
+                // Reject NQNs and malformed/control-containing names so a
+                // hostile iSCSI discovery portal cannot spoof an NVMe target
+                // name across the daemon's protocol discriminator.
+                guard !IQN.isNQN(value), IQN.isValid(value) else {
+                    acceptingCurrent = false
+                    continue
+                }
                 result.append(DiscoveredTarget(name: value, addresses: []))
+                acceptingCurrent = true
             case "TargetAddress":
-                if !result.isEmpty {
+                if acceptingCurrent, !result.isEmpty {
                     result[result.count - 1].addresses.append(value)
                 }
             default:

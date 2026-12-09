@@ -20,6 +20,7 @@ public enum CHAP {
 
     public enum CredentialError: Error, LocalizedError, Equatable {
         case emptyName
+        case invalidName(label: String)
         case emptySecret(label: String)
         case secretTooShort(label: String, length: Int)
         case sameSecretBothDirections
@@ -28,6 +29,8 @@ public enum CHAP {
             switch self {
             case .emptyName:
                 return "A CHAP user name is required."
+            case .invalidName(let label):
+                return "The \(label) contains control characters that cannot appear in iSCSI text parameters."
             case .emptySecret(let label):
                 return "The \(label) is empty."
             case .secretTooShort(let label, let length):
@@ -40,7 +43,7 @@ public enum CHAP {
 
         public var recoverySuggestion: String? {
             switch self {
-            case .emptyName:
+            case .emptyName, .invalidName:
                 return nil
             case .emptySecret, .secretTooShort:
                 return "RFC 7143 sets 12 characters as the minimum, and most targets "
@@ -81,7 +84,11 @@ public enum CHAP {
                                      mutualName: String? = nil,
                                      mutualSecret: String? = nil) throws -> Credentials {
             guard !name.isEmpty else { throw CredentialError.emptyName }
+            try checkName(name, label: "CHAP user name")
             try check(secret, label: "CHAP secret")
+            if let mutualName {
+                try checkName(mutualName, label: "mutual CHAP user name")
+            }
             if let mutualSecret {
                 try check(mutualSecret, label: "mutual CHAP secret")
                 // §9.2.1: a secret used for initiator authentication MUST NOT
@@ -92,6 +99,12 @@ public enum CHAP {
             }
             return Credentials(name: name, secret: secret,
                                mutualName: mutualName, mutualSecret: mutualSecret)
+        }
+
+        private static func checkName(_ name: String, label: String) throws {
+            guard name.utf8.allSatisfy({ $0 >= 0x20 && $0 != 0x7F }) else {
+                throw CredentialError.invalidName(label: label)
+            }
         }
 
         private static func check(_ secret: String, label: String) throws {

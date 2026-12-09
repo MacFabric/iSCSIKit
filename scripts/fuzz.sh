@@ -15,7 +15,7 @@ SECONDS_TO_RUN="${1:-30}"
 SEED="${2:-1}"
 
 echo "Building iscsi-pdu-fuzz with ASan..."
-swift build -c release --product iscsi-pdu-fuzz -Xswiftc -sanitize=address >/dev/null
-BIN="$(swift build -c release --product iscsi-pdu-fuzz -Xswiftc -sanitize=address --show-bin-path)/iscsi-pdu-fuzz"
+swift build -c release --product iscsi-pdu-fuzz -Xswiftc -sanitize=address -Xcc -fsanitize=address >/dev/null
+BIN="$(swift build -c release --product iscsi-pdu-fuzz -Xswiftc -sanitize=address -Xcc -fsanitize=address --show-bin-path)/iscsi-pdu-fuzz"
 
 exec "$BIN" fuzz "$SECONDS_TO_RUN" "$SEED"
